@@ -13,6 +13,7 @@ data/deploy-manifest.json と比較し、変更・追加ファイルだけを
 --dry-run は接続せず差分だけ表示する。
 """
 import argparse
+import base64
 import ftplib
 import hashlib
 import json
@@ -26,10 +27,30 @@ MANIFEST = os.path.join(BASE, "data", "deploy-manifest.json")
 PROTECTED = {".user.ini", "default_page.png"}
 
 
+def materialize_b64():
+    """*.b64 を元のバイナリファイルへ復元する。
+
+    画像などのバイナリはテキストとしてリポジトリに置き、
+    デプロイ時にここで復元してから同期する。.b64 自体は送らない。
+    """
+    for root, _dirs, files in os.walk(DIST):
+        for fn in files:
+            if fn.endswith(".b64"):
+                src = os.path.join(root, fn)
+                dst = src[: -len(".b64")]
+                with open(src, "rb") as f:
+                    data = base64.b64decode(f.read())
+                with open(dst, "wb") as f:
+                    f.write(data)
+                print(f"  B64 {os.path.relpath(dst, DIST)} ({len(data)} bytes)")
+
+
 def local_files():
     out = {}
     for root, _dirs, files in os.walk(DIST):
         for fn in files:
+            if fn.endswith(".b64"):
+                continue
             full = os.path.join(root, fn)
             rel = os.path.relpath(full, DIST).replace(os.sep, "/")
             h = hashlib.sha256()
@@ -89,6 +110,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
+    materialize_b64()
     local = local_files()
     old = load_manifest()
     uploads = [r for r, h in local.items() if old.get(r) != h]
