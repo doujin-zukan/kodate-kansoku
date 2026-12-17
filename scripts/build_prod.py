@@ -25,6 +25,7 @@
 """
 import json
 import pathlib
+import re
 import shutil
 
 import numpy as np
@@ -330,14 +331,57 @@ ADSENSE_LOADER = (
     'adsbygoogle.js?client=ca-pub-9549524315892885" '
     'crossorigin="anonymous"></script>\n'
 )
-ADSENSE_SLOT = (
-    '<div class="ad-slot" style="margin:16px 0;text-align:center">\n'
-    '<ins class="adsbygoogle" style="display:block" '
-    'data-ad-client="ca-pub-9549524315892885" data-ad-slot="9533069498" '
-    'data-ad-format="auto" data-full-width-responsive="true"></ins>\n'
-    '<script>(adsbygoogle = window.adsbygoogle || []).push({});</script>\n'
-    '</div>\n'
-)
+def ad_slot(pos):
+    # 手動広告（2026-12-17 社長指示で1ページ4枠程度へ増枠）
+    return (
+        f'<!-- observatory-{pos} -->\n'
+        '<div class="ad-slot" style="margin:16px 0;text-align:center">\n'
+        '<ins class="adsbygoogle" style="display:block" '
+        'data-ad-client="ca-pub-9549524315892885" data-ad-slot="9533069498" '
+        'data-ad-format="auto" data-full-width-responsive="true"></ins>\n'
+        '<script>(adsbygoogle = window.adsbygoogle || []).push({});</script>\n'
+        '</div>\n'
+    )
+
+
+ADSENSE_SLOT = ad_slot("top")
+
+
+def add_extra_ads(html):
+    """本文中盤2枠(mid1/mid2)＋フッター直前1枠(bottom)を追加する。
+
+    中盤はscript外のセクション/表/リスト/カードの閉じタグ直後に入れる
+    （script内文字列に当てない）。
+    """
+    script_ranges = [(m.start(), m.end()) for m in
+                     re.finditer(r"<script[\s>].*?</script>", html, re.S)]
+    def in_script(i):
+        return any(a <= i < b for a, b in script_ranges)
+    def eff(pos):
+        # script（巨大なデータJSON等）を除いた表示上の位置
+        return pos - sum(min(b, pos) - a for a, b in script_ranges if a < pos)
+    total = eff(len(html))
+    bounds = []
+    for m in re.finditer(r"</(?:section|table|ul|details)>|<h2[\s>]|<details[\s>]", html):
+        pos = m.end() if m.group(0).startswith("</") else m.start()
+        if not in_script(m.start()) and total * 0.15 < eff(pos) < total * 0.9:
+            bounds.append(pos)
+    spots = []
+    if total >= 4000 and bounds:
+        for frac in (0.42, 0.68):
+            spots.append(min(bounds, key=lambda b: abs(eff(b) - total * frac)))
+        spots = sorted(set(spots), reverse=True)
+    for i, s in enumerate(spots):
+        pos = "mid2" if len(spots) == 2 and i == 0 else "mid1"
+        html = html[:s] + "\n" + ad_slot(pos) + html[s:]
+    if len(spots) < 2 and "</footer>" in html:
+        # 中盤が取れない短いページ（診断トップ等）はフッター末尾にも1枠
+        html = html.replace("</footer>", ad_slot("footer") + "</footer>", 1)
+    if "<footer>" in html:
+        html = html.replace("<footer>", ad_slot("bottom") + "<footer>", 1)
+    elif "</body>" in html:
+        html = html.replace("</body>", ad_slot("bottom") + "</body>", 1)
+    return html
 
 
 def prod_template(tpl, title, desc, canon_path):
@@ -364,7 +408,7 @@ def station_page(st, s, footer, diag_ja):
     pool_note = ("" if s["land_mode"] == "station" else
                  f'<p class="note">この駅の土地取引サンプルが薄いため、土地値カーブは{s["line"]}全駅プールのものを表示しています。</p>')
     med = bp.fmt(s["overall"]["median"])
-    return f"""<!DOCTYPE html>
+    return add_extra_ads(f"""<!DOCTYPE html>
 <html lang="ja">
 <head>
 <meta charset="utf-8">
@@ -409,7 +453,7 @@ def station_page(st, s, footer, diag_ja):
 </div>
 </body>
 </html>
-"""
+""")
 
 
 def two_step_js(line_id, station_id, on_change):
@@ -460,7 +504,7 @@ def article_shell(title, desc, canon_path, h1, lead, body, footer, og_image=None
               f'<meta property="og:image:height" content="675">\n'
               f'<meta name="twitter:card" content="summary_large_image">\n'
               f'<meta name="twitter:image" content="{BASE_URL}{og_image}">\n')
-    return f"""<!DOCTYPE html>
+    return add_extra_ads(f"""<!DOCTYPE html>
 <html lang="ja">
 <head>
 <meta charset="utf-8">
@@ -490,7 +534,7 @@ def article_shell(title, desc, canon_path, h1, lead, body, footer, og_image=None
 </div>
 </body>
 </html>
-"""
+""")
 
 
 def articles_index(footer):
@@ -625,6 +669,7 @@ def main():
         ("山手線", "yamanote_api_en.csv", "yamanote_station_mapping.json", "_yamanote", "山手線全駅プール"),
         ("常磐線", "joban_api_en.csv", "joban_station_mapping.json", "_joban", "常磐線全駅プール"),
         ("小田原線", "odawara_api_en.csv", "odawara_station_mapping.json", "_odawara", "小田原線全駅プール"),
+        ("東西線", "tozai_api_en.csv", "tozai_station_mapping.json", "_tozai", "東西線全駅プール"),
     ]
     stations, st_stats, trend = [], {}, {}
     pooled_by_line, resid_by_line = {}, {}
@@ -684,7 +729,8 @@ def main():
                     '    <option value="総武本線">総武本線</option>\n'
                     '    <option value="山手線">山手線</option>\n'
                     '    <option value="常磐線">常磐線</option>\n'
-                    '    <option value="小田原線">小田急小田原線</option>')
+                    '    <option value="小田原線">小田急小田原線</option>\n'
+                    '    <option value="東西線">東京メトロ東西線</option>')
     footer = (FOOTER_PROD.replace("__DIAG_PERIOD__", diag_ja)
               .replace("__TREND_PERIOD__", trend_ja)
               .replace("__CREDIT__", bp.CREDIT))
@@ -694,8 +740,8 @@ def main():
         # テンプレート内の TX 前提の文言を2路線対応に置換する
         reps = [
             ("TX（つくばエクスプレス）沿線｜土地値＋建物残存価値で診断します",
-             "TX（つくばエクスプレス）・総武線・総武本線・山手線・常磐線・小田原線沿線｜土地値＋建物残存価値で診断します"),
-            ("最寄り駅（TX）", "最寄り駅（TX・総武線・総武本線・山手線・常磐線・小田原線）"),
+             "TX（つくばエクスプレス）・総武線・総武本線・山手線・常磐線・小田原線・東西線沿線｜土地値＋建物残存価値で診断します"),
+            ("最寄り駅（TX）", "最寄り駅（TX・総武線・総武本線・山手線・常磐線・小田原線・東西線）"),
             ("建物の残存価値はTX沿線全体の取引から構造・築年数ごとに測った中央値で",
              "建物の残存価値は同じ路線の沿線全体の取引から構造・築年数ごとに測った中央値で"),
             ("駅のサンプルが薄い場合はTX全駅プールのカーブを使い",
@@ -710,7 +756,7 @@ def main():
              '"、土地値カーブは" + st.line + "全駅プール（この駅の土地取引サンプル不足のため）"'),
             ('"、参考方式のカーブもTX全駅プールを使用"',
              '"、参考方式のカーブも" + st.line + "全駅プールを使用"'),
-            ("<h1>TX沿線エリアの相場</h1>", "<h1>TX・総武線・総武本線・山手線・常磐線・小田原線沿線エリアの相場</h1>"),
+            ("<h1>TX沿線エリアの相場</h1>", "<h1>TX・総武線・総武本線・山手線・常磐線・小田原線・東西線沿線エリアの相場</h1>"),
             ("駅の土地取引が薄い場合はTX全駅プールのカーブを表示し",
              "駅の土地取引が薄い場合は同じ路線の全駅プールのカーブを表示し"),
             ("<h2>建物残存価値（TX全駅プール・構造×築年数）</h2>",
@@ -727,15 +773,15 @@ def main():
 
     idx_tpl = prod_template(
         bp.INDEX_TEMPLATE,
-        "その戸建て価格は適正か？｜TX・総武線・総武本線・山手線・常磐線・小田原線沿線 戸建て価格診断",
-        "TX（つくばエクスプレス）・総武線・総武本線・山手線・常磐線・小田原線沿線の戸建て価格を、国土交通省の実取引価格から"
+        "その戸建て価格は適正か？｜TX・総武線・総武本線・山手線・常磐線・小田原線・東西線沿線 戸建て価格診断",
+        "TX（つくばエクスプレス）・総武線・総武本線・山手線・常磐線・小田原線・東西線沿線の戸建て価格を、国土交通省の実取引価格から"
         "「土地値＋建物残存価値」で診断。駅・徒歩分数・構造・築年数から適正価格を推定します。",
         "/")
     idx_tpl = idx_tpl.replace("<title>その戸建て価格は適正か？｜TX沿線 価格診断（試作）</title>",
-                              "<title>その戸建て価格は適正か？｜TX・総武線・総武本線・山手線・常磐線・小田原線沿線 戸建て価格診断</title>")
+                              "<title>その戸建て価格は適正か？｜TX・総武線・総武本線・山手線・常磐線・小田原線・東西線沿線 戸建て価格診断</title>")
     idx_tpl = fix_wording(idx_tpl)
     idx_tpl = idx_tpl.replace(
-        '<label for="station">最寄り駅（TX・総武線・総武本線・山手線・常磐線・小田原線）</label>\n'
+        '<label for="station">最寄り駅（TX・総武線・総武本線・山手線・常磐線・小田原線・東西線）</label>\n'
         '  <select id="station">__STATION_OPTIONS__</select>',
         '<label for="line">路線</label>\n'
         '  <select id="line">__LINE_OPTIONS__</select>\n'
@@ -757,7 +803,7 @@ def main():
                   .replace("__STATION_OPTIONS__", options)
                   .replace("__DATA_JSON__", data_json)
                   .replace("__ORDER_JSON__", json.dumps(order)))
-    (SITE / "index.html").write_text(index_html, encoding="utf-8")
+    (SITE / "index.html").write_text(add_extra_ads(index_html), encoding="utf-8")
 
     resid_rows = []
     for line_label, _f, _m, _sfx, _pl in lines:
@@ -780,12 +826,12 @@ def main():
             f'<td class="l">{"この駅の土地取引" if s["land_mode"] == "station" else s["line"] + "全駅プール（駅サンプル不足）"}</td></tr>')
     trend_json = json.dumps({"periods": periods, "series": trend}, ensure_ascii=False)
     area_tpl = prod_template(
-        bp.AREA_TEMPLATE, "TX・総武線・総武本線・山手線・常磐線・小田原線沿線エリアの相場",
-        "TX（つくばエクスプレス）・総武線・総武本線・山手線・常磐線・小田原線沿線の駅別相場。国土交通省の実取引価格から、"
+        bp.AREA_TEMPLATE, "TX・総武線・総武本線・山手線・常磐線・小田原線・東西線沿線エリアの相場",
+        "TX（つくばエクスプレス）・総武線・総武本線・山手線・常磐線・小田原線・東西線沿線の駅別相場。国土交通省の実取引価格から、"
         "土地値カーブ・価格推移・建物残存価値・取引件数を駅ごとに表示します。",
         "/area-tsukuba.html")
     area_tpl = area_tpl.replace("<title>TX沿線エリアの相場｜駅別の土地値・推移（試作）</title>",
-                                "<title>TX・総武線・総武本線・山手線・常磐線・小田原線沿線エリアの相場｜駅別の土地値・推移</title>")
+                                "<title>TX・総武線・総武本線・山手線・常磐線・小田原線・東西線沿線エリアの相場｜駅別の土地値・推移</title>")
     area_tpl = area_tpl.replace("2022年第1四半期〜2024年第3四半期", diag_ja)
     area_tpl = area_tpl.replace("2020年第1四半期〜2024年第3四半期", trend_ja)
     area_tpl = area_tpl.replace(
@@ -810,7 +856,7 @@ def main():
                  .replace("__RANK_ROWS__", "\n".join(rank_rows))
                  .replace("__DATA_JSON__", data_json)
                  .replace("__TREND_JSON__", trend_json))
-    (SITE / "area-tsukuba.html").write_text(area_html, encoding="utf-8")
+    (SITE / "area-tsukuba.html").write_text(add_extra_ads(area_html), encoding="utf-8")
 
     # 駅別ページ（全駅）
     st_dir = SITE / "station"
